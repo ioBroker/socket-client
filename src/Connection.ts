@@ -326,8 +326,14 @@ export class Connection<
         {
             reg: RegExp;
             cbs: (ioBroker.StateChangeHandler | BinaryStateChangeHandler)[];
+            /** Has a handler for Base64 values. They are deprecated and not read again after a reconnect */
+            binary?: boolean;
         }
     > = {};
+    /** The `ts` of the value the handlers of a state got last, `null` if there was no state. See `readMissedStates` */
+    private readonly deliveredStates = new Map<string, number | null>();
+    /** The states that changed while `readMissedStates` waits for its answers, which are older then */
+    private changedWhileReading: Set<string> | null = null;
     private readonly filesSubscribes: Record<
         string,
         {
@@ -1421,15 +1427,24 @@ export class Connection<
             } else {
                 !this.statesSubscribes[_id].cbs.includes(cb) && this.statesSubscribes[_id].cbs.push(cb);
             }
+            if (binary) {
+                this.statesSubscribes[_id].binary = true;
+            }
         }
 
         if (!this.connected) {
+            // the handler gets the values as soon as the connection is there
+            this.forgetDeliveredStates(ids);
             return;
         }
 
         if (toSubscribe.length) {
             // no answer from server required
             this._socket.emit('subscribe', toSubscribe);
+            if (!this.changedWhileReading) {
+                // from a former subscription
+                this.forgetDeliveredStates(toSubscribe);
+            }
         }
 
         // Try to get the current value(s) of the state(s) and call the change handlers
@@ -1454,10 +1469,12 @@ export class Connection<
                     states = await this.getForeignStates(ids[i]);
                 } catch (e) {
                     console.error(`Cannot getForeignStates "${ids[i]}": ${JSON.stringify(e)}`);
+                    this.forgetDeliveredStates(ids.slice(i));
                     return;
                 }
                 if (states) {
                     for (const [id, state] of Object.entries(states)) {
+                        this.rememberFirstValue(id, state);
                         Connection.callStateHandler(cb, id, state);
                     }
                 }
@@ -1468,14 +1485,97 @@ export class Connection<
                 states = await (Connection.isWeb() ? this.getStates(ids) : this.getForeignStates(ids));
             } catch (e) {
                 console.error(`Cannot getState "${ids.join(', ')}": ${e?.message ?? e}`);
+                this.forgetDeliveredStates(ids);
                 return;
             }
             if (states) {
                 for (const [id, state] of Object.entries(states)) {
+                    this.rememberFirstValue(id, state);
                     Connection.callStateHandler(cb, id, state);
                 }
             }
         }
+    }
+
+    /**
+     * Remembers the value that a new handler gets. If other handlers have an older one, that is kept: they did not get
+     * this value, and may have missed it.
+     *
+     * @param id The ioBroker state ID.
+     * @param state The value of the state
+     */
+    private rememberFirstValue(id: string, state: ioBroker.State | null | undefined): void {
+        if (!this.deliveredStates.has(id)) {
+            this.deliveredStates.set(id, state?.ts ?? null);
+        }
+    }
+
+    /**
+     * A handler did not get the values of these states. So they are handed over after the next connect, also if they
+     * have not changed until then.
+     *
+     * @param ids The ids or patterns of the states
+     */
+    private forgetDeliveredStates(ids: string[]): void {
+        for (const id of ids) {
+            if (id.includes('*')) {
+                const reg = new RegExp(pattern2RegEx(id));
+                for (const delivered of this.deliveredStates.keys()) {
+                    if (reg.test(delivered)) {
+                        this.deliveredStates.delete(delivered);
+                    }
+                }
+            } else {
+                this.deliveredStates.delete(id);
+            }
+        }
+    }
+
+    /**
+     * Hands over the changes of the subscribed states that were missed without a connection. The server sends only what
+     * changes from the subscription on, so without it a handler kept the old value until the next change, e.g. on a
+     * tablet that slept (ioBroker.vis-2#784).
+     *
+     * A value that is still the same is not handed over again: for a handler, every call is a change.
+     */
+    private async readMissedStates(): Promise<void> {
+        const subscribed = Object.keys(this.statesSubscribes).filter(
+            id => id !== this.ignoreState && !this.statesSubscribes[id].binary,
+        );
+        const ids = subscribed.filter(id => !id.includes('*'));
+        // the server takes a list of ids, but only one pattern
+        const requests: (string | string[])[] = subscribed.filter(id => id.includes('*'));
+        if (ids.length) {
+            requests.unshift(ids);
+        }
+
+        const changed = new Set<string>();
+        this.changedWhileReading = changed;
+        for (const request of requests) {
+            let states: Record<string, ioBroker.State | null> | undefined;
+            try {
+                states = await (Array.isArray(request) && Connection.isWeb()
+                    ? this.getStates(request)
+                    : this.getForeignStates(request));
+            } catch (e) {
+                if (!this.connected || this.changedWhileReading !== changed) {
+                    // the connection is lost again: everything is read after the next connect
+                    return;
+                }
+                console.error(`Cannot read the states after the connect: ${e?.message ?? e}`);
+                continue;
+            }
+            if (this.changedWhileReading !== changed) {
+                // a later connect reads them meanwhile
+                return;
+            }
+            for (const [id, state] of Object.entries(states ?? {})) {
+                if (!changed.has(id) && this.deliveredStates.get(id) !== (state?.ts ?? null)) {
+                    this.stateChange(id, state);
+                }
+            }
+        }
+        this.changedWhileReading = null;
     }
 
     /** Calls a state change handler. Its exception or rejection is only logged, so it cannot stop the caller */
@@ -1695,6 +1795,8 @@ export class Connection<
      * @param state The new state value.
      */
     private stateChange(id: string, state: ioBroker.State | null | undefined): void {
+        this.deliveredStates.set(id, state?.ts ?? null);
+        this.changedWhileReading?.add(id);
         for (const sub of Object.values(this.statesSubscribes)) {
             if (sub.reg.test(id)) {
                 for (const cb of sub.cbs) {
@@ -2217,6 +2319,8 @@ export class Connection<
                 const [id, filePattern] = key.split('$%$');
                 this._socket.emit('subscribeFiles', id, filePattern);
             });
+            // the server sends only the changes from now on
+            void this.readMissedStates();
         } else if (!isEnable && this.subscribed) {
             this.subscribed = false;
             // un-subscribe objects
@@ -3677,6 +3781,8 @@ export class Connection<
         for (const key of Object.keys(this.statesSubscribes)) {
             delete this.statesSubscribes[key];
         }
+        this.deliveredStates.clear();
+        this.changedWhileReading = null;
         for (const key of Object.keys(this.objectsSubscribes)) {
             delete this.objectsSubscribes[key];
         }
