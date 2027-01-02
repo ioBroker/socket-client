@@ -51,7 +51,7 @@ console.log(await adminConnection.getHosts());
 	Placeholder for the next version (at the beginning of the line):
 	### **WORK IN PROGRESS**
 -->
-### **WORK IN PROGRESS**
+### 5.7.1 (2027-01-02)
 * (@GermanBluefox) Fixed: after a reconnect, the subscribed states are read again and the handlers get the values that changed without a connection. Before, they kept the old values until the next change (ioBroker.vis-2#784)
 * (@GermanBluefox) Updated packages
 
