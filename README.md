@@ -53,6 +53,7 @@ console.log(await adminConnection.getHosts());
 -->
 ### **WORK IN PROGRESS**
 * (@GermanBluefox) Fixed: after a reconnect, the subscribed states are read again and the handlers get the values that changed without a connection. Before, they kept the old values until the next change (ioBroker.vis-2#784)
+* (@GermanBluefox) Updated packages
 
 ### 5.7.0 (2026-11-17)
 * (@GermanBluefox) Added `checkFeatureSupportedByHost` command
