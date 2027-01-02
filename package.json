@@ -70,6 +70,6 @@
     "@iobroker/eslint-config": "^2.3.4",
     "@iobroker/types": "^8.0.5",
     "@types/node": "^22.20.8",
-    "typescript": "~6.0.3"
+    "typescript": "~7.1.2"
   }
 }
