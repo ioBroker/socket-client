@@ -67,7 +67,7 @@ describe('Connection permissions', () => {
             object: { read: true, list: true, write: true, delete: true },
         };
         /** The rights a new object gets by default: owner and group read and write, everybody else reads */
-        const ADMIN_OWNED = {
+        const ADMIN_OWNED: { acl: ioBroker.StateACL } = {
             acl: {
                 owner: 'system.user.admin',
                 ownerGroup: 'system.group.administrator',
@@ -86,9 +86,13 @@ describe('Connection permissions', () => {
 
         it('uses the rights of the owner and of the owner group', () => {
             conn.acl = WRITER;
-            const own = { acl: { ...ADMIN_OWNED.acl, owner: 'system.user.writer', object: 0x604 } };
+            const own: { acl: ioBroker.StateACL } = {
+                acl: { ...ADMIN_OWNED.acl, owner: 'system.user.writer', object: 0x604 },
+            };
             assert.equal(conn.hasObjectPermission(own, 'write'), true);
-            const group = { acl: { ...ADMIN_OWNED.acl, ownerGroup: 'system.group.writer', object: 0x064 } };
+            const group: { acl: ioBroker.StateACL } = {
+                acl: { ...ADMIN_OWNED.acl, ownerGroup: 'system.group.writer', object: 0x064 },
+            };
             assert.equal(conn.hasObjectPermission(group, 'write'), true);
             const groupReadOnly = { acl: { ...group.acl, object: 0x646 } };
             assert.equal(conn.hasObjectPermission(groupReadOnly, 'write'), false);
@@ -104,7 +108,7 @@ describe('Connection permissions', () => {
 
         it('checks a state with the rights of the object, if it has none of its own', () => {
             conn.acl = RESTRICTED;
-            const objectOnly = {
+            const objectOnly: { acl: ioBroker.ObjectACL } = {
                 acl: { owner: 'system.user.admin', ownerGroup: 'system.group.administrator', object: 0x666 },
             };
             assert.equal(conn.hasObjectPermission(objectOnly, 'write', 'state'), true);

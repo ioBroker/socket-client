@@ -2264,7 +2264,8 @@ export class Connection<
                     if (err) {
                         reject(err);
                     } else {
-                        this.objects = res ?? {};
+                        // the typings allow `null` for a missing object, but the server sends only existing ones here
+                        this.objects = (res ?? {}) as Record<string, ioBroker.Object>;
                         resolve(this.objects);
                     }
                 });
@@ -2285,7 +2286,8 @@ export class Connection<
                     if (err) {
                         reject(err);
                     } else {
-                        resolve(res);
+                        // the declared type stays as it was, so that the code of the users of this library still compiles
+                        resolve(res as Record<string, ioBroker.Object> | undefined);
                     }
                 });
             },
@@ -3370,7 +3372,7 @@ export class Connection<
         let shift = 0;
         if (acl.owner === this.acl.user) {
             shift = 8;
-        } else if (this.acl.groups?.includes(acl.ownerGroup as `system.group.${string}`)) {
+        } else if (this.acl.groups?.includes(acl.ownerGroup)) {
             shift = 4;
         }
         return !!(rights & (flag << shift));
