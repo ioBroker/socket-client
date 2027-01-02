@@ -1131,6 +1131,261 @@ describe('Connection.subscriptions', () => {
         });
     });
 
+    // ioBroker.vis-2#784: a tablet that slept showed the old values until they changed again
+    describe('values after a reconnect', () => {
+        const state = (val: ioBroker.StateValue, ts: number): ioBroker.State => ({ ...STATE, val, ts, lc: ts });
+
+        let handler: ReturnType<typeof mock.fn<ioBroker.StateChangeHandler>>;
+        /** What the server has */
+        let states: Record<string, ioBroker.State | null>;
+
+        const calls = (fn = handler): any[][] => fn.mock.calls.map(call => call.arguments);
+
+        /** Answers like the server: for a list of ids each of them, for a pattern the states there are */
+        const read = (pattern: string | string[]): any[] => [
+            null,
+            Array.isArray(pattern)
+                ? Object.fromEntries(pattern.map(id => [id, states[id] ?? null]))
+                : Object.fromEntries(Object.entries(states).filter(([id]) => id.startsWith(pattern.slice(0, -1)))),
+        ];
+
+        beforeEach(async () => {
+            await connect();
+            states = { 'a.0.x': state(1, 1000), 'a.0.y': state(2, 1000) };
+            socket.respond('getForeignStates', read);
+            handler = mock.fn<ioBroker.StateChangeHandler>();
+        });
+
+        for (const event of ['reconnect', 'connect']) {
+            it(`hands over what has changed without a connection, on "${event}"`, async () => {
+                await conn.subscribeState(['a.0.x', 'a.0.y'], handler);
+                handler.mock.resetCalls();
+                socket.clearRequests();
+
+                socket.fire('disconnect');
+                states['a.0.x'] = state(5, 2000);
+                socket.fire(event, true);
+                await flush();
+
+                assert.deepEqual(argsOf('getForeignStates'), [[['a.0.x', 'a.0.y']]]);
+                assert.deepEqual(calls(), [['a.0.x', state(5, 2000)]]);
+            });
+        }
+
+        it('asks after the new subscription, so that no change is lost in between', async () => {
+            await conn.subscribeState('a.0.x', handler);
+            socket.clearRequests();
+
+            await reconnect();
+
+            const names = socket.requests.map(request => request.name);
+            assert.ok(names.indexOf('getForeignStates') > names.lastIndexOf('subscribe'), names.join());
+        });
+
+        it('asks a web server with "getStates"', async () => {
+            (globalThis as any).socketUrl = 'http://localhost:8082';
+            socket.respond('getStates', read);
+            await conn.subscribeState('a.0.x', handler);
+            handler.mock.resetCalls();
+
+            socket.fire('disconnect');
+            states['a.0.x'] = state(5, 2000);
+            socket.fire('reconnect');
+            await flush();
+
+            assert.equal(socket.requestsOf('getForeignStates').length, 0);
+            assert.deepEqual(calls(), [['a.0.x', state(5, 2000)]]);
+        });
+
+        it('compares with the last change and not with the first value', async () => {
+            await conn.subscribeState('a.0.x', handler);
+            states['a.0.x'] = state(5, 2000);
+            serverEvent('stateChange', 'a.0.x', states['a.0.x']);
+            handler.mock.resetCalls();
+
+            await reconnect();
+
+            assert.equal(handler.mock.callCount(), 0);
+        });
+
+        it('hands over a state that is written with the same value, or whose time went back', async () => {
+            await conn.subscribeState(['a.0.x', 'a.0.y'], handler);
+            handler.mock.resetCalls();
+
+            socket.fire('disconnect');
+            states['a.0.x'] = { ...state(1, 2000), lc: 1000 };
+            states['a.0.y'] = state(3, 500);
+            socket.fire('reconnect');
+            await flush();
+
+            assert.deepEqual(
+                calls().map(([id, { val, ts }]) => [id, val, ts]),
+                [
+                    ['a.0.x', 1, 2000],
+                    ['a.0.y', 3, 500],
+                ],
+            );
+        });
+
+        it('tells of a state that was deleted or created meanwhile', async () => {
+            await conn.subscribeState(['a.0.x', 'a.0.new'], handler);
+            handler.mock.resetCalls();
+
+            socket.fire('disconnect');
+            delete states['a.0.x'];
+            states['a.0.new'] = state(7, 2000);
+            socket.fire('reconnect');
+            await flush();
+
+            assert.deepEqual(calls(), [
+                ['a.0.x', null],
+                ['a.0.new', state(7, 2000)],
+            ]);
+
+            handler.mock.resetCalls();
+            await reconnect();
+            assert.equal(handler.mock.callCount(), 0);
+        });
+
+        it('reads patterns one by one and calls each handler once per change', async () => {
+            const patternHandler = mock.fn<ioBroker.StateChangeHandler>();
+            await conn.subscribeState('a.0.*', patternHandler);
+            await conn.subscribeState('a.0.x', handler);
+            patternHandler.mock.resetCalls();
+            handler.mock.resetCalls();
+            socket.clearRequests();
+
+            socket.fire('disconnect');
+            states['a.0.x'] = state(5, 2000);
+            states['a.0.y'] = state(6, 2000);
+            socket.fire('reconnect');
+            await flush();
+
+            assert.deepEqual(argsOf('getForeignStates'), [[['a.0.x']], ['a.0.*']]);
+            assert.deepEqual(calls(), [['a.0.x', state(5, 2000)]]);
+            assert.deepEqual(calls(patternHandler), [
+                ['a.0.x', state(5, 2000)],
+                ['a.0.y', state(6, 2000)],
+            ]);
+        });
+
+        it('does not replace a change with the older value of the answer', async () => {
+            await conn.subscribeState('a.0.x', handler);
+            handler.mock.resetCalls();
+            delete socket.responders.getForeignStates;
+
+            socket.fire('disconnect');
+            socket.fire('reconnect');
+            serverEvent('stateChange', 'a.0.x', state(9, 3000));
+            socket.lastAnswer('getForeignStates')(null, { 'a.0.x': state(5, 2000) });
+            await flush();
+
+            assert.deepEqual(calls(), [['a.0.x', state(9, 3000)]]);
+        });
+
+        it('does not forget a handler if another one subscribes the state while the values are read', async () => {
+            await conn.subscribeState('a.0.x', handler);
+            handler.mock.resetCalls();
+            delete socket.responders.getForeignStates;
+
+            socket.fire('disconnect');
+            socket.fire('reconnect');
+            const readAgain = socket.lastAnswer('getForeignStates');
+            const second = mock.fn<ioBroker.StateChangeHandler>();
+            const promise = conn.subscribeState('a.0.x', second);
+            // the later request is answered first
+            socket.lastAnswer('getForeignStates')(null, { 'a.0.x': state(5, 2000) });
+            await promise;
+            readAgain(null, { 'a.0.x': state(5, 2000) });
+            await flush();
+
+            assert.deepEqual(calls(), [['a.0.x', state(5, 2000)]]);
+            assert.deepEqual(calls(second)[0], ['a.0.x', state(5, 2000)]);
+        });
+
+        it('does not hand over an unchanged state that was subscribed, unsubscribed and subscribed again', async () => {
+            await conn.subscribeState('a.0.x', handler);
+            conn.unsubscribeState('a.0.x', handler);
+            states['a.0.x'] = state(5, 2000);
+            await conn.subscribeState('a.0.x', handler);
+            handler.mock.resetCalls();
+
+            await reconnect();
+
+            assert.equal(handler.mock.callCount(), 0);
+        });
+
+        for (const [what, ids] of [
+            ['an id', ['a.0.x']],
+            ['a pattern', ['a.0.*']],
+        ] as [string, string[]][]) {
+            it(`gives a handler that subscribed ${what} without a connection its value`, async () => {
+                await conn.subscribeState(['a.0.x', 'a.0.y'], mock.fn());
+
+                socket.fire('disconnect');
+                await conn.subscribeState(ids, handler);
+                assert.equal(handler.mock.callCount(), 0);
+                socket.fire('reconnect');
+                await flush();
+
+                assert.deepEqual(calls()[0], ['a.0.x', state(1, 1000)]);
+            });
+        }
+
+        it('reads again what could not be read because the connection was lost', async () => {
+            delete socket.responders.getForeignStates;
+            const promise = conn.subscribeState('a.0.x', handler);
+            socket.fire('disconnect');
+            await promise;
+            assert.equal(handler.mock.callCount(), 0);
+
+            // and lost once more while the values are read
+            socket.fire('reconnect');
+            socket.fire('disconnect');
+            await flush();
+            consoleError.mock.resetCalls();
+            socket.respond('getForeignStates', read);
+            socket.fire('reconnect');
+            await flush();
+
+            assert.deepEqual(calls(), [['a.0.x', state(1, 1000)]]);
+            assert.equal(consoleError.mock.callCount(), 0);
+        });
+
+        it('goes on with the next request if one fails', async () => {
+            await conn.subscribeState('a.0.x', handler);
+            await conn.subscribeState('a.0.*', handler);
+            handler.mock.resetCalls();
+            consoleError.mock.resetCalls();
+
+            socket.fire('disconnect');
+            states['a.0.y'] = state(6, 2000);
+            socket.respond('getForeignStates', pattern =>
+                Array.isArray(pattern) ? ['permissionError'] : read(pattern),
+            );
+            socket.fire('reconnect');
+            await flush();
+
+            assert.deepEqual(calls(), [['a.0.y', state(6, 2000)]]);
+            assert.equal(consoleError.mock.callCount(), 1);
+        });
+
+        it('does not ask for an unsubscribed, a binary or the ignored state', async () => {
+            socket.respond('getBinaryState', () => [null, 'AAEC']);
+            conn.setStateToIgnore(IGNORED);
+            await conn.subscribeState('a.0.x', handler);
+            await conn.subscribeState('a.0.bin', true, mock.fn<BinaryStateChangeHandler>());
+            await conn.subscribeState(IGNORED, handler);
+            conn.unsubscribeState('a.0.x', handler);
+            socket.clearRequests();
+
+            await reconnect();
+
+            assert.equal(socket.requestsOf('getForeignStates').length, 0);
+            assert.equal(socket.requestsOf('getBinaryState').length, 0);
+        });
+    });
+
     describe('requireLog', () => {
         let onLog: ReturnType<typeof mock.fn<(message: LogMessage) => void>>;
 
