@@ -419,4 +419,4 @@ console.log(await adminConnection.getHosts());
 
 The MIT License (MIT)
 
-Copyright (c) 2021-2026 Jochen Kühner
+Copyright (c) 2021-2027 Jochen Kühner
